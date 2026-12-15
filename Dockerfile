@@ -1,7 +1,6 @@
 ARG BASE_IMAGE=docker.io/codercom/code-server:latest
 
-############################# Builder: toolchains -> /env/lib #############################
-FROM ${BASE_IMAGE} AS builder
+FROM ${BASE_IMAGE} AS base
 USER 0:0
 
 ENV HOME=/root \
@@ -25,15 +24,13 @@ ENV PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$GOROOT/bin:$GOPATH/bin:$ANDROID_HOME/pl
 WORKDIR /root
 SHELL ["/bin/bash","-o","pipefail","-c"]
 
-# Minimal build-time deps only; heavy runtime packages live in the final stage.
+FROM base AS builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates curl wget jq git unzip xz-utils python3 file libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p "$CODER_LIB"
-
-######################################################### Java #########################################################
+FROM builder AS java
 # Adoptium lists a feature release before its GA build ships, so walk down to the newest one that has a binary.
 RUN mkdir -p "$JAVA_HOME" \
     && JAVA_URL="" \
@@ -44,9 +41,9 @@ RUN mkdir -p "$JAVA_HOME" \
     && test -n "$JAVA_URL" \
     && curl -fsSL "$JAVA_URL" | tar -xz -C "$JAVA_HOME" --strip-components=1
 
-######################################################### Go #########################################################
-# Install Go and gopls, then keep only the gopls binary (drop module/build caches).
-RUN wget -qO- "https://go.dev/dl/$(curl -s https://go.dev/dl/?mode=json | jq -r '.[0].version').linux-amd64.tar.gz" | tar -xz -C "$CODER_LIB" \
+FROM builder AS golang
+RUN mkdir -p "$CODER_LIB" \
+    && wget -qO- "https://go.dev/dl/$(curl -s https://go.dev/dl/?mode=json | jq -r '.[0].version').linux-amd64.tar.gz" | tar -xz -C "$CODER_LIB" \
     && mkdir -p "$GOPATH" \
     && go install golang.org/x/tools/gopls@latest \
     && go install golang.org/x/tools/cmd/goimports@latest \
@@ -54,10 +51,7 @@ RUN wget -qO- "https://go.dev/dl/$(curl -s https://go.dev/dl/?mode=json | jq -r 
     && find "$GOPATH" -mindepth 1 -maxdepth 1 ! -name bin -exec rm -rf {} + \
     && rm -rf "$HOME/.cache"
 
-######################################################### Android #########################################################
-# INSTALL_ANDROID=true installs the full Android app toolchain: cmdline-tools +
-# build-tools + platforms here, plus the Flutter SDK below. Default false keeps
-# only platform-tools (adb/fastboot) fetched directly from Google.
+FROM java AS android
 ARG INSTALL_ANDROID=true
 RUN mkdir -p "$CODER_LIB/android" \
     && if [ "$INSTALL_ANDROID" != "true" ]; then \
@@ -78,18 +72,18 @@ RUN mkdir -p "$CODER_LIB/android" \
          && set +o pipefail \
          && yes | "$SDKMANAGER" --sdk_root="$CODER_LIB/android" --licenses >/dev/null \
          && set -o pipefail \
-         && BUILD_TOOLS_VERSION=$("$SDKMANAGER" --sdk_root="$CODER_LIB/android" --list | awk '/^ +build-tools[;\/][0-9.]+ / {print $1}' | sort -V | tail -n1) \
-         && PLATFORM_VERSION=$("$SDKMANAGER" --sdk_root="$CODER_LIB/android" --list | awk '/^ +platforms[;\/]android-[0-9]+ / {print $1}' | sort -V | tail -n1) \
+         && PACKAGES=$("$SDKMANAGER" --sdk_root="$ANDROID_HOME" --list) \
+         && BUILD_TOOLS_VERSION=$(echo "$PACKAGES" | awk '/^ +build-tools[;\/][0-9.]+ / {print $1}' | sort -V | tail -n1) \
+         && PLATFORM_VERSION=$(echo "$PACKAGES" | awk '/^ +platforms[;\/]android-[0-9]+([.][0-9]+)? / {print $1}' | sort -V | tail -n1) \
          && test -n "$BUILD_TOOLS_VERSION" \
          && test -n "$PLATFORM_VERSION" \
          && set +o pipefail \
          && yes | "$SDKMANAGER" --sdk_root="$CODER_LIB/android" "platform-tools" "$BUILD_TOOLS_VERSION" "$PLATFORM_VERSION" \
-         && yes | "$SDKMANAGER" --sdk_root="$CODER_LIB/android" --licenses \
-         && set -o pipefail; \
+         && set -o pipefail \
+         && test -x "$ANDROID_HOME/platform-tools/adb"; \
        fi
 
-######################################################### Flutter #########################################################
-# Installed only with INSTALL_ANDROID=true (see the Android section above).
+FROM android AS flutter
 RUN if [ "$INSTALL_ANDROID" = "true" ]; then \
       touch /.dockerenv \
       && curl -sL https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json \
@@ -104,17 +98,15 @@ RUN if [ "$INSTALL_ANDROID" = "true" ]; then \
       && rm -rf /tmp/*; \
     fi
 
-######################################################### Rust #########################################################
+FROM builder AS rust
 RUN mkdir -p "$RUSTUP_HOME" "$CARGO_HOME" \
-    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -q -y --no-modify-path --default-toolchain stable \
-    && rustup component add rust-src --toolchain stable \
-    && rustup component add rust-analyzer --toolchain stable \
-    && rustup component add rustfmt clippy --toolchain stable \
-    && rustup component remove rust-docs --toolchain stable || true \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -q -y --no-modify-path --profile minimal --default-toolchain stable \
+    && rustup component add rust-src rust-analyzer rustfmt clippy --toolchain stable \
+    && rustc --version && cargo --version \
     && rm -rf "$CARGO_HOME/registry" "$CARGO_HOME/git" "$RUSTUP_HOME/tmp" \
     && rm -rf /tmp/*
 
-######################################################### Node js #########################################################
+FROM builder AS node
 RUN mkdir -p "$NVM_DIR" /usr/local/lib/node \
     && NVM_VERSION="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/nvm-sh/nvm/releases/latest | sed 's#.*/##')" \
     && curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_VERSION}/install.sh" | bash \
@@ -129,71 +121,9 @@ RUN mkdir -p "$NVM_DIR" /usr/local/lib/node \
     && npm cache clean --force \
     && rm -rf "$NVM_DIR/.cache" "$NVM_DIR/.git" "$HOME/.npm"
 
-############################# Final image #############################
-FROM ${BASE_IMAGE}
-USER 0:0
-
-ENV HOME=/root \
-    CODER_LIB=/env/lib \
-    JAVA_HOME=/env/lib/java \
-    GOROOT=/env/lib/go \
-    GOPATH=/root/.gopath \
-    ANDROID_HOME=/env/lib/android \
-    ANDROID_SDK_ROOT=/env/lib/android \
-    ANDROID_CMDLINE_TOOLS_ROOT=/env/lib/android/cmdline-tools/latest \
-    FLUTTER_ROOT=/env/lib/flutter \
-    FLUTTER_ROOT_USAGE_WARNING=false \
-    RUSTUP_HOME=/env/lib/rust/rustup \
-    CARGO_HOME=/env/lib/rust/cargo \
-    NVM_DIR=/env/lib/nvm \
-    NODE_HOME=/usr/local/lib/node/current \
-    LANG=en_US.UTF-8 \
-    LC_ALL=en_US.UTF-8
-ENV PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$GOROOT/bin:$GOPATH/bin:$ANDROID_HOME/platform-tools:$ANDROID_CMDLINE_TOOLS_ROOT/bin:$FLUTTER_ROOT/bin:$CARGO_HOME/bin:$PATH"
-
-WORKDIR /root
-SHELL ["/bin/bash","-o","pipefail","-c"]
-
-# Locales + runtime packages + GitHub CLI, all in one layer cleaned in-place.
-RUN sed -i -e 's|^# en_US.UTF-8 UTF-8|en_US.UTF-8 UTF-8|' \
-           -e 's|^# zh_TW.UTF-8 UTF-8|zh_TW.UTF-8 UTF-8|' \
-           -e 's|^# zh_CN.UTF-8 UTF-8|zh_CN.UTF-8 UTF-8|' \
-           -e 's|^# zh_HK.UTF-8 UTF-8|zh_HK.UTF-8 UTF-8|' /etc/locale.gen \
-    && locale-gen \
-    && if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
-         sed -i 's/^Components: .*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
-       else \
-         sed -i -E 's/^(deb[^#]*) main(.*)$/\1 main contrib non-free non-free-firmware\2/' /etc/apt/sources.list; \
-       fi \
-    && apt-get update \
-    && apt-get remove nano -y \
-    && apt-get install -y --no-install-recommends \
-       bash-completion python3 python3-pip python3-venv pipx netcat-openbsd iputils-ping chromium fonts-noto-cjk \
-       wget jq curl vim zip git unzip xz-utils pkg-config libssl-dev ca-certificates patchelf \
-       libatomic1 ripgrep build-essential shellcheck sshpass tmux poppler-utils \
-       file 7zip fzf fd-find tree git-lfs cmake ninja-build clang clangd gdb universal-ctags zstd \
-       ffmpeg vainfo intel-media-va-driver-non-free libmfx-gen1.2 libvpl2 intel-gpu-tools \
-    && mkdir -p -m 755 /etc/apt/keyrings \
-    && wget -nv -O /etc/apt/keyrings/githubcli-archive-keyring.gpg https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
-    && mkdir -p -m 755 /etc/apt/sources.list.d \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends gh \
-    && apt-get purge -y vim-tiny \
-    && ln -sf /usr/bin/python3 /usr/bin/python \
-    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
-    && git lfs install --system \
-    && apt-get clean \
-    && find /usr/share/doc -mindepth 1 -maxdepth 1 ! -name fzf -exec rm -rf {} + \
-    && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/man/* /usr/share/info/*
-
-######################################################### Intel OpenCL (official compute-runtime debs) #########################################################
-# Debian dropped intel-opencl-icd from trixie and bookworm's build is ancient, so pull
-# the latest official debs: IGC (compiler) + NEO (ICD, gmmlib, Level Zero runtime).
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ocl-icd-libopencl1 clinfo \
-    && mkdir -p /tmp/intel-ocl \
+FROM builder AS packages
+RUN wget -nv -O /tmp/githubcli-archive-keyring.gpg https://cli.github.com/packages/githubcli-archive-keyring.gpg
+RUN mkdir -p /tmp/intel-ocl \
     && NEO_JSON="$(curl -fsSL https://api.github.com/repos/intel/compute-runtime/releases/latest)" \
     && echo "$NEO_JSON" \
        | jq -r '.assets[].browser_download_url' \
@@ -206,11 +136,38 @@ RUN apt-get update \
     && curl -fsSL "https://api.github.com/repos/intel/intel-graphics-compiler/releases/tags/${IGC_TAG}" \
        | jq -r '.assets[].browser_download_url' \
        | grep -E '/intel-igc-(core|opencl)-2_[^/]+_amd64\.deb$' \
-       | xargs -n1 curl -fsSLO --output-dir /tmp/intel-ocl \
-    && apt-get install -y --no-install-recommends /tmp/intel-ocl/*.deb \
-    && rm -rf /tmp/intel-ocl \
+       | xargs -n1 curl -fsSLO --output-dir /tmp/intel-ocl
+
+FROM base AS runtime
+COPY --from=packages --chmod=0644 /tmp/githubcli-archive-keyring.gpg /etc/apt/keyrings/
+RUN --mount=type=bind,from=packages,source=/tmp/intel-ocl,target=/tmp/intel-ocl \
+    sed -i -e 's|^# en_US.UTF-8 UTF-8|en_US.UTF-8 UTF-8|' \
+           -e 's|^# zh_TW.UTF-8 UTF-8|zh_TW.UTF-8 UTF-8|' \
+           -e 's|^# zh_CN.UTF-8 UTF-8|zh_CN.UTF-8 UTF-8|' \
+           -e 's|^# zh_HK.UTF-8 UTF-8|zh_HK.UTF-8 UTF-8|' /etc/locale.gen \
+    && locale-gen \
+    && if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+         sed -i 's/^Components: .*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
+       else \
+         sed -i -E 's/^(deb[^#]*) main(.*)$/\1 main contrib non-free non-free-firmware\2/' /etc/apt/sources.list; \
+       fi \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update \
+    && apt-get remove nano -y \
+    && apt-get install -y --no-install-recommends \
+       bash-completion python3 python3-pip python3-venv pipx netcat-openbsd iputils-ping chromium fonts-noto-cjk \
+       wget jq curl vim zip git unzip xz-utils pkg-config libssl-dev ca-certificates patchelf \
+       libatomic1 ripgrep build-essential shellcheck sshpass tmux poppler-utils \
+       file 7zip fzf fd-find tree git-lfs cmake ninja-build clang clangd gdb universal-ctags zstd \
+       ffmpeg vainfo intel-media-va-driver-non-free libmfx-gen1.2 libvpl2 intel-gpu-tools \
+       gh ocl-icd-libopencl1 clinfo /tmp/intel-ocl/*.deb \
+    && apt-get purge -y vim-tiny \
+    && ln -sf /usr/bin/python3 /usr/bin/python \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && git lfs install --system \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
+    && find /usr/share/doc -mindepth 1 -maxdepth 1 ! -name fzf -exec rm -rf {} + \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/man/* /usr/share/info/*
 
 ######################################################### Extra CLI tools (latest release binaries) #########################################################
 # uv (Astral) + yq + difftastic + ruff + radare2: resolve the newest GitHub release tag, then fetch the binary.
@@ -243,13 +200,14 @@ RUN UV_TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/
     && uv --version && uvx --version && yq --version && difft --version && ruff --version && opencode --version \
     && r2 -v && python3 -c 'import unicorn, capstone, qiling' && ilspycmd --version
 
-# Pull in the prebuilt toolchains (clean trees only — no build/download caches).
-COPY --from=builder /env/lib /env/lib
-COPY --from=builder /usr/local/lib/node /usr/local/lib/node
-COPY --from=builder /root/.gopath/bin /root/.gopath/bin
+FROM runtime AS final
+COPY --link --from=flutter /env/lib /env/lib
+COPY --link --from=golang /env/lib/go /env/lib/go
+COPY --link --from=golang /root/.gopath/bin /root/.gopath/bin
+COPY --link --from=rust /env/lib/rust /env/lib/rust
+COPY --link --from=node /env/lib/nvm /env/lib/nvm
+COPY --link --from=node /usr/local/lib/node /usr/local/lib/node
 
-# Restore the few bits of per-user state that don't live under /env/lib.
-# (Flutter finds the SDK via ANDROID_SDK_ROOT/ANDROID_HOME; nvm is sourced by the profile script.)
 RUN git config --global --add safe.directory "$FLUTTER_ROOT" \
     && npm config set registry https://registry.npmmirror.com/
 
@@ -302,6 +260,20 @@ RUN cat <<'EOF' >/usr/local/bin/claude && chmod +x /usr/local/bin/claude
 bin="$(ls -d "${XDG_DATA_HOME:-$HOME/.local/share}"/code-server/extensions/anthropic.claude-code-*/resources/native-binary/claude 2>/dev/null | sort -V | tail -n1)"
 if [ -z "$bin" ] || [ ! -x "$bin" ]; then
   echo "claude: anthropic.claude-code extension is not installed" >&2
+  exit 127
+fi
+exec "$bin" "$@"
+EOF
+
+RUN cat <<'EOF' >/usr/local/bin/codex && chmod +x /usr/local/bin/codex
+#!/bin/sh
+bin=$(
+  for path in "${XDG_DATA_HOME:-$HOME/.local/share}"/code-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex; do
+    [ -x "$path" ] && printf '%s\n' "$path"
+  done | sort -V | tail -n1
+)
+if [ -z "$bin" ]; then
+  echo "codex: no executable found in the openai.chatgpt extension" >&2
   exit 127
 fi
 exec "$bin" "$@"
@@ -409,10 +381,19 @@ if [ -f /usr/share/bash-completion/completions/git ]; then
   . /usr/share/bash-completion/completions/git
 fi
 if [ -s "$NVM_DIR/nvm.sh" ]; then
-  . "$NVM_DIR/nvm.sh"
-fi
-if [ -s "$NVM_DIR/bash_completion" ]; then
-  . "$NVM_DIR/bash_completion"
+  nvm() {
+    unset -f nvm
+    . "$NVM_DIR/nvm.sh" --use || return
+    nvm "$@"
+  }
+  if [ -s "$NVM_DIR/bash_completion" ]; then
+    _coder_nvm_complete() {
+      nvm --version >/dev/null || return
+      . "$NVM_DIR/bash_completion" || return
+      return 124
+    }
+    complete -F _coder_nvm_complete nvm
+  fi
 fi
 
 if command -v fzf >/dev/null 2>&1; then
@@ -422,17 +403,17 @@ if command -v fzf >/dev/null 2>&1; then
 fi
 
 git_prompt_info() {
-  local branch dirty yellow green reset
-  branch=$(git branch --show-current 2>/dev/null) || return
-  [ -n "$branch" ] || return
-  dirty=$(git status --porcelain 2>/dev/null)
-  yellow=$(printf '\001\033[0;33m\002')
-  green=$(printf '\001\033[0;32m\002')
-  reset=$(printf '\001\033[0m\002')
-  if [ -n "$dirty" ]; then
-    printf '%s(%s ✗)%s' "$yellow" "$branch" "$reset"
+  local status branch
+  status=$(git --no-optional-locks status --porcelain=v2 --branch --no-ahead-behind 2>/dev/null) || return
+  branch=${status#*'# branch.head '}
+  branch=${branch%%$'\n'*}
+  if [ "$branch" = '(detached)' ]; then
+    return
+  fi
+  if [[ "$status" == *$'\n'[^#]* ]]; then
+    printf '\001\033[0;33m\002(%s ✗)\001\033[0m\002' "$branch"
   else
-    printf '%s(%s ✓)%s' "$green" "$branch" "$reset"
+    printf '\001\033[0;32m\002(%s ✓)\001\033[0m\002' "$branch"
   fi
 }
 

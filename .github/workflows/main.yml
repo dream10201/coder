@@ -6,6 +6,10 @@ on:
     - cron: '0 10 */3 * *'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   docker:
     runs-on: ubuntu-latest
@@ -17,15 +21,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # 1. 获取 code-server 最新版本号
       - name: Fetch latest code-server version
         id: codeserver
+        shell: bash
         run: |
-          LATEST=$(curl -s https://api.github.com/repos/coder/code-server/releases/latest | jq -r '.tag_name')
-          echo "latest=$LATEST" >> $GITHUB_OUTPUT
-          echo "image_tag=${LATEST#v}" >> $GITHUB_OUTPUT
+          LATEST=$(curl -fsSL --retry 3 https://api.github.com/repos/coder/code-server/releases/latest |
+            jq -er '.tag_name | select(type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+\\z"))')
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${LATEST#v}" >> "$GITHUB_OUTPUT"
 
       # 2. 读取本地保存的版本号
       - name: Read local version
@@ -36,7 +42,7 @@ jobs:
           else
             LOCAL="none"
           fi
-          echo "local=$LOCAL" >> $GITHUB_OUTPUT
+          echo "local=$LOCAL" >> "$GITHUB_OUTPUT"
 
       # 3. 判断是否需要构建
       - name: Check version difference
@@ -85,9 +91,12 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+          no-cache: ${{ github.event_name == 'workflow_dispatch' }}
           build-args: |
             BASE_IMAGE=docker.io/codercom/code-server:${{ steps.codeserver.outputs.image_tag }}
-            INSTALL_ANDROID=false
+            INSTALL_ANDROID=true
           tags: |
             ghcr.io/dream10201/coder:latest
             ghcr.io/dream10201/coder:${{ steps.codeserver.outputs.latest }}
@@ -104,5 +113,5 @@ jobs:
           git config user.email "action@github.com"
           git add .github/version
           git commit -m "Update version to ${{ steps.codeserver.outputs.latest }}"
-          git remote set-url origin https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
           git push origin master
