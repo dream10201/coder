@@ -244,16 +244,6 @@ RUN npm install -g @ast-grep/cli \
     && npm cache clean --force \
     && rm -rf "$HOME/.npm" "$HOME/.cache"
 
-######################################################### code-server extensions #########################################################
-# Built in the final stage so its node_modules / npm cache never persist in a layer.
-RUN git clone --depth=1 https://github.com/dream10201/scrcpy_sidebar.git /tmp/scrcpy_sidebar \
-    && cd /tmp/scrcpy_sidebar \
-    && npm install \
-    && npm run build \
-    && npx --yes @vscode/vsce package --out /tmp/scrcpy_sidebar.vsix \
-    && code-server --install-extension /tmp/scrcpy_sidebar.vsix --extensions-dir /usr/lib/code-server/lib/vscode/extensions/ \
-    && rm -rf /tmp/scrcpy_sidebar /tmp/scrcpy_sidebar.vsix "$HOME/.npm" "$HOME/.cache"
-
 ######################################################### claude (from the code-server extension) #########################################################
 RUN cat <<'EOF' >/usr/local/bin/claude && chmod +x /usr/local/bin/claude
 #!/bin/sh
