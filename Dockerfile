@@ -266,7 +266,7 @@ if [ -z "$bin" ]; then
   echo "codex: no executable found in the openai.chatgpt extension" >&2
   exit 127
 fi
-exec "$bin" "$@"
+exec "$bin" --disable daemon_auto_start "$@"
 EOF
 
 ######################################################### Profile scripts #########################################################
